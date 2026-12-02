@@ -97,8 +97,8 @@ public sealed record AuthorStyleProfile
     // ── L2 软指纹 ──
 
     /// <summary>
-    /// few-shot 锚定**样本池**。构建时每类场景留 Top-N（默认 8），总计 ≤48 段、每段 120~350 字；
-    /// 生成时按当前场景 + 章号只取 2~3 段放进**不可缓存段**（见
+    /// few-shot 锚定**样本池**。构建时每类场景留 Top-N（默认 16），总计 ≤96 段、每段 120~350 字；
+    /// 生成时按当前场景 + 章号只取 3 段放进**不可缓存段**（见
     /// <see cref="AuthorStyleBuilder.SelectSamples"/>）。旧档案只有 6 段也能照常读取。
     /// </summary>
     public IReadOnlyList<StyleSample> Samples { get; init; } = Array.Empty<StyleSample>();
@@ -108,7 +108,15 @@ public sealed record AuthorStyleProfile
     /// <summary>作者守则（LLM 归纳 + 人工确认）。空 = 尚未提炼。</summary>
     public IReadOnlyList<string> Rules { get; init; } = Array.Empty<string>();
 
+    /// <summary>
+    /// 同题材改写对照卡（Before/After）：平庸 AI 腔 vs 目标作者句法写法。
+    /// 独立存 <c>{id}.contrasts.json</c>，重算档案不会覆盖；注入可缓存前缀或样本区。
+    /// </summary>
+    public IReadOnlyList<StyleContrast> Contrasts { get; init; } = Array.Empty<StyleContrast>();
+
     public sealed record SignatureWord(string Word, double PerK);
+
+    public sealed record StyleContrast(string Id, string Before, string After, string Note = "");
 
     /// <summary>
     /// 一条锚定样本。前两个位置参数保持与旧档案 JSON 兼容（旧档只有 Scene/Text），
@@ -130,6 +138,9 @@ public sealed record AuthorStyleProfile
 
         /// <summary>人工禁用后不参与选样；旧档默认 true。</summary>
         public bool Enabled { get; init; } = true;
+
+        /// <summary>人工置顶/固定：优先参与选样，旧档默认 false。</summary>
+        public bool Pinned { get; init; } = false;
     }
 }
 
@@ -193,6 +204,39 @@ public static class AuthorStyleStore
             .Select(r => r.Trim()).ToArray();
         File.WriteAllText(RulesFile(id),
             System.Text.Json.JsonSerializer.Serialize(lines, JsonOpts));
+    }
+
+    private static string ContrastsFile(string id) => Path.Combine(Directory, id + ".contrasts.json");
+
+    /// <summary>读取同题材改写对照卡；文件不存在返回空表。</summary>
+    public static IReadOnlyList<AuthorStyleProfile.StyleContrast> LoadContrasts(string id)
+    {
+        if (!ValidId(id)) return Array.Empty<AuthorStyleProfile.StyleContrast>();
+        var file = ContrastsFile(id);
+        if (!File.Exists(file)) return Array.Empty<AuthorStyleProfile.StyleContrast>();
+        try
+        {
+            return System.Text.Json.JsonSerializer.Deserialize<AuthorStyleProfile.StyleContrast[]>(
+                       File.ReadAllText(file), JsonOpts)
+                   ?? Array.Empty<AuthorStyleProfile.StyleContrast>();
+        }
+        catch { return Array.Empty<AuthorStyleProfile.StyleContrast>(); }
+    }
+
+    /// <summary>写同题材改写对照卡（独立文件，重算档案不会冲掉）。</summary>
+    public static void SaveContrasts(string id, IEnumerable<AuthorStyleProfile.StyleContrast> contrasts)
+    {
+        if (!ValidId(id)) throw new ArgumentException($"非法档案 Id：{id}");
+        System.IO.Directory.CreateDirectory(Directory);
+        var arr = contrasts.Where(c => !string.IsNullOrWhiteSpace(c.Before) && !string.IsNullOrWhiteSpace(c.After))
+            .ToArray();
+        var file = ContrastsFile(id);
+        if (arr.Length == 0)
+        {
+            if (File.Exists(file)) File.Delete(file);
+            return;
+        }
+        File.WriteAllText(file, System.Text.Json.JsonSerializer.Serialize(arr, JsonOpts));
     }
 
     // ── 调参（tuning）：覆盖自动推导的开关与措辞 ──
@@ -294,12 +338,17 @@ public static class AuthorStyleStore
 
     /// <summary>全部档案（按创建时间降序）。目录不存在返回空表。</summary>
     public static List<AuthorStyleProfile> List()
-    {        var result = new List<AuthorStyleProfile>();
+    {
+        var result = new List<AuthorStyleProfile>();
         if (!System.IO.Directory.Exists(Directory)) return result;
         foreach (var file in System.IO.Directory.GetFiles(Directory, "*.json"))
         {
-            if (file.EndsWith(".rules.json", StringComparison.Ordinal)) continue;
-            // 走 Get 才能合并独立守则 + 顺带迁移旧档
+            if (file.EndsWith(".rules.json", StringComparison.Ordinal)
+                || file.EndsWith(".contrasts.json", StringComparison.Ordinal)
+                || file.EndsWith(StyleTuning.FileSuffix, StringComparison.Ordinal)
+                || file.EndsWith(".pending.json", StringComparison.Ordinal))
+                continue;
+            // 走 Get 才能合并独立守则与对照卡 + 顺带迁移旧档
             var p = Get(Path.GetFileNameWithoutExtension(file));
             if (p != null) result.Add(p);
         }
@@ -318,11 +367,24 @@ public static class AuthorStyleStore
             if (p == null || string.IsNullOrWhiteSpace(p.Id)) return null;
 
             var rules = LoadRules(p.Id);
-            if (rules.Count > 0) return p with { Rules = rules };
-            // 旧档案的 Rules 还嵌在主 JSON 里：首次读取时迁移到独立文件，
-            // 之后 style_profile_import 重算档案就不会把它们冲掉。
-            if (p.Rules.Count > 0) SaveRules(p.Id, p.Rules);
-            return p;
+            if (rules.Count == 0 && p.Rules.Count > 0)
+            {
+                // 旧档案的 Rules 还嵌在主 JSON 里：首次读取时迁移到独立文件，
+                // 之后 style_profile_import 重算档案就不会把它们冲掉。
+                SaveRules(p.Id, p.Rules);
+                rules = p.Rules;
+            }
+            var contrasts = LoadContrasts(p.Id);
+            if (contrasts.Count == 0 && p.Contrasts.Count > 0)
+            {
+                SaveContrasts(p.Id, p.Contrasts);
+                contrasts = p.Contrasts;
+            }
+            return p with
+            {
+                Rules = rules.Count > 0 ? rules : p.Rules,
+                Contrasts = contrasts.Count > 0 ? contrasts : p.Contrasts,
+            };
         }
         catch { return null; }
     }
@@ -332,11 +394,16 @@ public static class AuthorStyleStore
         System.IO.Directory.CreateDirectory(Directory);
         var file = SafePath(profile.Id)
                    ?? throw new ArgumentException($"非法档案 Id：{profile.Id}");
-        // 守则只存 rules.json；主档案留空，避免出现两份真相。
+        // 守则与对照卡只存独立文件；主档案留空，避免出现两份真相。
         if (profile.Rules.Count > 0) SaveRules(profile.Id, profile.Rules);
+        if (profile.Contrasts.Count > 0) SaveContrasts(profile.Id, profile.Contrasts);
         File.WriteAllText(file,
             System.Text.Json.JsonSerializer.Serialize(
-                profile with { Rules = Array.Empty<string>() }, JsonOpts));
+                profile with
+                {
+                    Rules = Array.Empty<string>(),
+                    Contrasts = Array.Empty<AuthorStyleProfile.StyleContrast>(),
+                }, JsonOpts));
     }
 
     public static bool Delete(string id)
@@ -346,6 +413,8 @@ public static class AuthorStyleStore
         File.Delete(file);
         var rf = RulesFile(id);
         if (File.Exists(rf)) File.Delete(rf);
+        var cf = ContrastsFile(id);
+        if (File.Exists(cf)) File.Delete(cf);
         return true;
     }
 
@@ -1161,14 +1230,279 @@ public static class AuthorStyleBuilder
         }
     }
 
+    /// <summary>
+    /// 面向真实创作请求的增强选样（兼容旧 <see cref="SelectSamples"/>）：
+    /// 1. 支持按本次写作摘要（标题 / 大纲 / 指令）做 2-gram 相关性打分；
+    /// 2. 置顶样本（Pinned）与用户定稿（u*）自动获得高优先权；
+    /// 3. 开启 complementary 时采用「多槽位互补」：主场景高相关样本 + 句法节奏反差样本 +
+    ///    置顶/结构位样本（开篇/章末线索），避免连取 3 段同质样本导致匀速发力。
+    /// </summary>
+    public static List<AuthorStyleProfile.StyleSample> SelectSamplesForRequest(
+        AuthorStyleProfile p, string? scene, int chapterNumber,
+        string? query = null, int count = SamplesPerRequest,
+        bool spread = false, bool complementary = true)
+    {
+        if (spread)
+            return SelectSamples(p, scene, chapterNumber, count, spread: true);
+
+        var pool = p.Samples.Where(s => s.Enabled && !string.IsNullOrWhiteSpace(s.Text)).ToList();
+        if (pool.Count == 0 || count <= 0) return new();
+
+        var want = NormalizeScene(scene);
+        var seed = StableHash(chapterNumber);
+        var q = (query ?? "").Trim();
+        var qGrams = q.Length >= 2 ? Bigrams(q) : null;
+
+        double Score(int idx)
+        {
+            var s = pool[idx];
+            var baseScore = s.Fit > 0 ? s.Fit : 0.5;
+            if (s.Pinned) baseScore += 0.35;
+            else if (s.Id.StartsWith("u", StringComparison.OrdinalIgnoreCase)) baseScore += 0.20;
+            if (qGrams != null && qGrams.Count > 0)
+            {
+                var ov = Jaccard(qGrams, Bigrams(s.Text));
+                baseScore += Math.Min(0.45, ov * 2.5);
+            }
+            return baseScore;
+        }
+
+        if (want == null)
+        {
+            var byScene = SceneOrder
+                .Select(sc => Enumerable.Range(0, pool.Count)
+                    .Where(i => pool[i].Scene == sc)
+                    .OrderByDescending(Score)
+                    .ToList())
+                .Where(g => g.Count > 0)
+                .ToList();
+            if (byScene.Count > 0)
+            {
+                var start = seed % byScene.Count;
+                var mixed = new List<int>();
+                for (var k = 0; k < count && k < byScene.Count; k++)
+                {
+                    var group = byScene[(start + k) % byScene.Count];
+                    var band = Math.Min(group.Count, 4);
+                    var chosen = group[(seed / byScene.Count + k) % band];
+                    if (!mixed.Contains(chosen)) mixed.Add(chosen);
+                }
+                if (mixed.Count < count)
+                {
+                    foreach (var i in Enumerable.Range(0, pool.Count).OrderByDescending(Score))
+                    {
+                        if (mixed.Count >= count) break;
+                        if (!mixed.Contains(i)) mixed.Add(i);
+                    }
+                }
+                return mixed.Select(i => pool[i]).ToList();
+            }
+        }
+
+        var primary = new List<int>();
+        var secondary = new List<int>();
+        for (var i = 0; i < pool.Count; i++)
+        {
+            if (want == null || pool[i].Scene == want) primary.Add(i);
+            else secondary.Add(i);
+        }
+        if (primary.Count == 0)
+        {
+            primary = secondary;
+            secondary = new List<int>();
+        }
+
+        var rankedPrimary = primary.OrderByDescending(Score).ToList();
+        var topBandCount = Math.Min(rankedPrimary.Count, Math.Max(count * 2, 6));
+        var rotatedTop = Rotate(rankedPrimary.Take(topBandCount).ToList(), seed);
+        var restPrimary = rankedPrimary.Skip(topBandCount).ToList();
+        var orderedPrimary = rotatedTop.Concat(restPrimary).ToList();
+
+        if (!complementary || count < 2)
+        {
+            var simple = orderedPrimary.Take(count).ToList();
+            if (simple.Count < count)
+                simple.AddRange(Rotate(secondary, seed).Take(count - simple.Count));
+            return simple.Select(i => pool[i]).ToList();
+        }
+
+        var chosenIndices = new List<int>();
+        // 槽位 1：当前场景 + 查询最匹配（按章号在 Top 带内确定性轮换）
+        chosenIndices.Add(orderedPrimary[0]);
+
+        // 槽位 2：同场景内的节奏反差样本（句长差 + 避开同章重复来源）
+        if (chosenIndices.Count < count && orderedPrimary.Count >= 2)
+        {
+            var firstLen = MedianSentenceLen(pool[chosenIndices[0]].Text);
+            var firstSrc = pool[chosenIndices[0]].Source;
+            var contrast = orderedPrimary
+                .Where(i => !chosenIndices.Contains(i))
+                .OrderByDescending(i =>
+                    Math.Abs(MedianSentenceLen(pool[i].Text) - firstLen)
+                    + (pool[i].Source != firstSrc ? 8.0 : 0.0)
+                    + Score(i) * 5.0)
+                .First();
+            chosenIndices.Add(contrast);
+        }
+
+        // 槽位 3：置顶/用户定稿优先；否则看大纲/指令是否有开篇/章末结构线索；最后补同场景多样来源
+        if (chosenIndices.Count < count)
+        {
+            var pinnedOrUser = Enumerable.Range(0, pool.Count)
+                .Where(i => !chosenIndices.Contains(i)
+                         && (pool[i].Pinned || pool[i].Id.StartsWith("u", StringComparison.OrdinalIgnoreCase)))
+                .OrderByDescending(i => pool[i].Scene == want ? 1 : 0)
+                .ThenByDescending(Score)
+                .ToList();
+            if (pinnedOrUser.Count > 0)
+            {
+                chosenIndices.Add(pinnedOrUser[seed % pinnedOrUser.Count]);
+            }
+            else
+            {
+                string? structScene = null;
+                if (q.Length > 0)
+                {
+                    if (want != "章末收束" && (q.Contains("结尾") || q.Contains("章末") || q.Contains("收束") || q.Contains("悬念") || q.Contains("尾声")))
+                        structScene = "章末收束";
+                    else if (want != "开篇起笔" && (q.Contains("开篇") || q.Contains("起笔") || q.Contains("第1章") || q.Contains("第一章")))
+                        structScene = "开篇起笔";
+                }
+                var structPool = structScene == null
+                    ? new List<int>()
+                    : Enumerable.Range(0, pool.Count)
+                        .Where(i => pool[i].Scene == structScene && !chosenIndices.Contains(i))
+                        .OrderByDescending(Score)
+                        .ToList();
+                if (structPool.Count > 0)
+                {
+                    chosenIndices.Add(structPool[seed % Math.Min(structPool.Count, 4)]);
+                }
+                else
+                {
+                    var usedSources = chosenIndices.Select(i => pool[i].Source).ToHashSet(StringComparer.Ordinal);
+                    var next = orderedPrimary
+                        .Where(i => !chosenIndices.Contains(i))
+                        .OrderByDescending(i => usedSources.Contains(pool[i].Source) ? 0 : 1)
+                        .ThenByDescending(Score)
+                        .FirstOrDefault(-1);
+                    if (next >= 0) chosenIndices.Add(next);
+                }
+            }
+        }
+
+        foreach (var i in orderedPrimary.Concat(Rotate(secondary, seed)))
+        {
+            if (chosenIndices.Count >= count) break;
+            if (!chosenIndices.Contains(i)) chosenIndices.Add(i);
+        }
+
+        return chosenIndices.Select(i => pool[i]).ToList();
+    }
+
+    /// <summary>
+    /// 本书高分定稿自锚：从当前章之前的已写章节中，挑选与目标档案契合度最高（≥65 分）
+    /// 且无 AI 病态腔的 1~2 段作为"本书本地风格锚点"，抑制连载中的风格漂移滚雪球效应。
+    /// 为避免与 BuildPriorChapterBrief 重复，紧邻上一章末尾 850 字会自动跳过。
+    /// </summary>
+    public static List<AuthorStyleProfile.StyleSample> SelectBookSelfSamples(
+        NovelProject? project, AuthorStyleProfile profile,
+        int currentChapterNumber, string? scene = null, int maxCount = 1)
+    {
+        if (project == null || currentChapterNumber <= 1 || maxCount <= 0) return new();
+        var want = NormalizeScene(scene);
+        var candidates = new List<(AuthorStyleProfile.StyleSample Sample, int Score, int SceneMatch)>();
+
+        foreach (var ch in project.Chapters
+                     .Where(c => c.ChapterNumber > 0
+                              && c.ChapterNumber < currentChapterNumber
+                              && !string.IsNullOrWhiteSpace(c.Content))
+                     .OrderByDescending(c => c.ChapterNumber))
+        {
+            var content = ch.Content;
+            if (ch.ChapterNumber == currentChapterNumber - 1)
+            {
+                // 上章末尾 800 字已作为剧情前情注入，自锚只取前段，避免重复占上下文
+                if (content.Length <= 1150) continue;
+                content = content[..^850];
+            }
+            if (VisibleChars(content) < 260) continue;
+
+            var paras = content.Split('\n').Where(x => VisibleChars(x) >= 4).ToList();
+            var buf = new List<string>();
+            var chars = 0;
+
+            void EvalWindow()
+            {
+                if (chars < 150) return;
+                var text = string.Join("\n", buf);
+                if (StyleAudit.Analyze(text).Hits.Any(h => PathologicalKinds.Contains(h.Kind))) return;
+                var report = ScoreSimilarity(profile, text);
+                if (report.Score < 65) return;
+                var wScene = GuessScene(null, null, text) ?? "日常推进";
+                var match = want != null && wScene == want ? 1 : 0;
+                candidates.Add((new AuthorStyleProfile.StyleSample(wScene, text)
+                {
+                    Id = $"self-ch{ch.ChapterNumber}",
+                    Source = $"本书第{ch.ChapterNumber}章（契合 {report.Score}/100）",
+                    Note = DescribeSample(text) + "｜延续本书已确立的文风手感",
+                    Fit = Math.Round(report.Score / 100.0, 3),
+                    Enabled = true,
+                }, report.Score, match));
+            }
+
+            foreach (var p in paras)
+            {
+                buf.Add(p.Trim());
+                chars += VisibleChars(p);
+                if (chars >= 260)
+                {
+                    EvalWindow();
+                    buf.Clear();
+                    chars = 0;
+                }
+            }
+            EvalWindow();
+        }
+
+        return candidates
+            .OrderByDescending(x => x.SceneMatch)
+            .ThenByDescending(x => x.Score)
+            .Take(maxCount)
+            .Select(x => x.Sample)
+            .ToList();
+    }
+
+    /// <summary>
+    /// 同题材改写对照块（放进可缓存段，独立于 BuildAnchorBlock 以免拉长纯指纹锚定块）。
+    /// 当档案中配置了 Before/After 改写对照卡时生效。
+    /// </summary>
+    public static string BuildContrastBlock(AuthorStyleProfile p)
+    {
+        if (p.Contrasts.Count == 0) return "";
+        var sb = new StringBuilder();
+        sb.AppendLine($"【同题材改写对照 —— 目标作者：{p.Name}】");
+        sb.AppendLine("遇到容易写成常规套话的桥段时，按下列对照转换句法与信息密度（只学改写手法，不照搬内容）：");
+        foreach (var c in p.Contrasts.Take(3))
+        {
+            sb.AppendLine();
+            sb.AppendLine($"· 对照 {c.Id}" + (string.IsNullOrWhiteSpace(c.Note) ? "" : $"（{c.Note}）"));
+            sb.AppendLine($"  [常规AI腔] {c.Before.Trim()}");
+            sb.AppendLine($"  [{p.Name}式] {c.After.Trim()}");
+        }
+        return sb.ToString().TrimEnd();
+    }
+
     /// <summary>动态样本块（进不可缓存段）。每段带场景、出处与「示范了什么」。</summary>
     public static string BuildSampleBlock(
         AuthorStyleProfile p, IReadOnlyList<AuthorStyleProfile.StyleSample> samples,
         string? rhythmName = null,
-        IReadOnlyList<AuthorStyleProfile.StyleSample>? rhythmSamples = null)
+        IReadOnlyList<AuthorStyleProfile.StyleSample>? rhythmSamples = null,
+        IReadOnlyList<AuthorStyleProfile.StyleSample>? bookSelfSamples = null)
     {
         var hasRhythm = rhythmSamples is { Count: > 0 };
-        if (samples.Count == 0 && !hasRhythm) return "";
+        var hasSelf = bookSelfSamples is { Count: > 0 };
+        if (samples.Count == 0 && !hasRhythm && !hasSelf) return "";
         var sb = new StringBuilder();
 
         if (hasRhythm)
@@ -1201,13 +1535,112 @@ public static class AuthorStyleBuilder
             }
         }
 
-        if (!hasRhythm) Dump(samples, null);
+        if (!hasRhythm)
+        {
+            if (samples.Count > 0) Dump(samples, null);
+        }
         else
         {
             if (samples.Count > 0) Dump(samples, $"句式示范（{p.Name}）");
             Dump(rhythmSamples!, $"分段示范（{rhythmName}）");
         }
+        if (hasSelf)
+            Dump(bookSelfSamples!, "本书高分自锚（延续前文已确立手感）");
         return sb.ToString().TrimEnd();
+    }
+
+    public sealed record StyleGuardReport(
+        int Score,
+        bool NeedsPolish,
+        IReadOnlyList<string> Issues,
+        string Summary,
+        string FixInstructions);
+
+    /// <summary>
+    /// 生成后纯本地文风自检（毫秒级、零 token 成本）。
+    /// 检测作者相似度、病态腔、签名词堆砌及句长/逗号/对话占比大幅漂移，
+    /// 并产出可直接交给局部微调的精确诊断指令。
+    /// </summary>
+    public static StyleGuardReport EvaluateStyleGuard(
+        AuthorStyleProfile profile, AuthorStyleProfile? rhythmProfile, string text)
+    {
+        var effective = rhythmProfile == null || ReferenceEquals(rhythmProfile, profile)
+            ? profile
+            : profile with
+            {
+                ParagraphMedian = rhythmProfile.ParagraphMedian,
+                DialogueRatio = rhythmProfile.DialogueRatio,
+            };
+
+        var sim = ScoreSimilarity(effective, text);
+        var seg = StyleAudit.Split(text);
+        var visible = seg.VisibleChars;
+        if (visible < 100)
+            return new StyleGuardReport(sim.Score, false, Array.Empty<string>(), "字数不足 100，跳过风格门控。", "");
+
+        var issues = new List<string>();
+        var fixes = new List<string>();
+
+        var pathological = StyleAudit.Analyze(text).Hits
+            .Where(h => h.Kind is "翻译腔" or "升华" or "僵笑弧度" or "冗余代词")
+            .ToList();
+        if (pathological.Count > 0)
+        {
+            var kinds = string.Join("、", pathological.Select(h => h.Kind).Distinct());
+            issues.Add($"命中病态腔：{kinds}");
+            fixes.Add($"清除文中的「{kinds}」痕迹（删掉总结升华句、翻译腔或刻板微表情，改用动作或具体感官细节收束）");
+        }
+
+        foreach (var w in effective.SignatureWords)
+        {
+            if (w.PerK <= 0) continue;
+            var actual = CountOf(text, w.Word) * 1000.0 / visible;
+            if (actual > w.PerK * 3 && actual > 0.6)
+            {
+                issues.Add($"单词堆砌「{w.Word}」({actual:0.0}/千字，目标 {w.PerK:0.0})");
+                fixes.Add($"减少高频重复词「{w.Word}」（当前 {actual:0.0}/千字，远超目标 {w.PerK:0.0}/千字），替换成具体动作或省去");
+            }
+        }
+
+        if (visible >= 300)
+        {
+            var medSent = Median(seg.SentenceLengths);
+            if (effective.SentenceMedian > 0 && Math.Abs(medSent - effective.SentenceMedian) / effective.SentenceMedian > 0.45)
+            {
+                issues.Add($"中位句长偏离（当前 {medSent:0} 字，目标 {effective.SentenceMedian:0} 字）");
+                fixes.Add($"调整句长分布：当前中位 {medSent:0} 字，需向目标 {effective.SentenceMedian:0} 字靠拢（" +
+                          (medSent < effective.SentenceMedian ? "适当合并过碎短句" : "拆分过长从句") + "）");
+            }
+
+            var commaTotal = text.Count(c => c == '，');
+            var sentTotal = 0;
+            foreach (var sen in Regex.Split(text, @"[。！？…；”」]+"))
+                if (VisibleChars(sen) >= 4) sentTotal++;
+            var commaPer = sentTotal == 0 ? 0 : (double)commaTotal / sentTotal;
+            if (effective.CommaPerSentence > 0 && Math.Abs(commaPer - effective.CommaPerSentence) / effective.CommaPerSentence > 0.45)
+            {
+                issues.Add($"每句逗号偏离（当前 {commaPer:0.0}，目标 {effective.CommaPerSentence:0.0}）");
+                fixes.Add($"调整断句逗号密度：当前每句 {commaPer:0.0} 个，目标约 {effective.CommaPerSentence:0.0} 个");
+            }
+
+            var dlgRatio = (double)StyleAudit.CountInteractiveDialogue(seg.Paragraphs) / visible;
+            if (effective.DialogueRatio >= 0.12 && Math.Abs(dlgRatio - effective.DialogueRatio) / effective.DialogueRatio > 0.55)
+            {
+                issues.Add($"对话占比偏离（当前 {dlgRatio:P0}，目标 {effective.DialogueRatio:P0}）");
+                fixes.Add(dlgRatio < effective.DialogueRatio
+                    ? $"对话偏少（{dlgRatio:P0} vs 目标 {effective.DialogueRatio:P0}），把部分概述改成人物直接开口交谈"
+                    : $"对话偏多（{dlgRatio:P0} vs 目标 {effective.DialogueRatio:P0}），压缩冗长对白，补入动作与叙述");
+            }
+        }
+
+        var needsPolish = sim.Score < 60 || pathological.Count > 0 || issues.Count >= 2;
+        var summary = issues.Count == 0
+            ? $"契合 {sim.Score}/100（正常）"
+            : $"契合 {sim.Score}/100 · {string.Join("；", issues)}";
+        var fixInstructions = fixes.Count == 0
+            ? ""
+            : string.Join("\n", fixes.Select((f, i) => $"{i + 1}. {f}"));
+        return new StyleGuardReport(sim.Score, needsPolish, issues, summary, fixInstructions);
     }
 
     // ------------------------------------------------------------------
@@ -1254,11 +1687,11 @@ public static class AuthorStyleBuilder
     //  场景分桶与代表段挑选
     // ------------------------------------------------------------------
 
-    /// <summary>每类场景留几段。6 类 × 8 = 上限 48 段。</summary>
-    internal const int SamplesPerScene = 8;
+    /// <summary>每类场景留几段。6 类 × 16 = 上限 96 段（大池小取，本地存储不影响请求 token）。</summary>
+    internal const int SamplesPerScene = 16;
 
-    /// <summary>样本池上限（构建期）。注入期每次只取 2~3 段，不占缓存前缀。</summary>
-    internal const int MaxSamples = 48;
+    /// <summary>样本池上限（构建期）。注入期每次只取 3 段，不占缓存前缀。</summary>
+    internal const int MaxSamples = 96;
 
     /// <summary>每次请求注入几段。</summary>
     public const int SamplesPerRequest = 3;
@@ -1398,10 +1831,24 @@ public static class AuthorStyleBuilder
                 if (shortSeg.W != null) forced.Add((shortSeg.W, shortSeg.Fit, "短促段"));
             }
 
+            // 池内节律多样性补充：从贴合度前一半里各取 2 段偏短句/偏长句窗口，避免 16 段全挤在同一个句长点
+            var diverse = new List<(SampleWindow W, double Fit, string Kind)>();
+            if (scored.Count >= 8)
+            {
+                var poolHalf = scored.Take(Math.Max(8, scored.Count / 2)).ToList();
+                foreach (var x in poolHalf.OrderBy(x => MedianSentenceLen(string.Join("\n", x.W.Paragraphs))).Take(2))
+                    diverse.Add((x.W, x.Fit, ""));
+                foreach (var x in poolHalf.OrderByDescending(x => MedianSentenceLen(string.Join("\n", x.W.Paragraphs))).Take(2))
+                    diverse.Add((x.W, x.Fit, ""));
+            }
+
             var grams = new List<HashSet<string>>();
             var perChapter = new Dictionary<string, int>(StringComparer.Ordinal);
             var taken = 0;
-            foreach (var (w, fit, kind) in forced.Concat(ranked.Select(x => (x.W, x.Fit, ""))))
+            foreach (var (w, fit, kind) in forced
+                         .Concat(ranked.Take(SamplesPerScene / 2).Select(x => (x.W, x.Fit, "")))
+                         .Concat(diverse)
+                         .Concat(ranked.Skip(SamplesPerScene / 2).Select(x => (x.W, x.Fit, ""))))
             {
                 if (taken >= SamplesPerScene || picked.Count >= MaxSamples) break;
                 var text = string.Join("\n", w.Paragraphs);

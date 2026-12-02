@@ -514,20 +514,23 @@ internal static class McpServer
         new ToolDef
         {
             name = "style_profile_samples",
-            description = "管理作者风格样本池：列样本 / 预览全文 / 禁用 / 启用 / 删除 / 加入自己定稿 / 写作者守则。" +
-                          "生成时按当前场景 + 章号从池里取 2~3 段原文注入（放在不可缓存段，不打断缓存前缀）。" +
-                          "导入语料后先 action=list 抽查，遇到杂页或串专名的样本就 disable。" +
-                          "守则单独保存，重新 style_profile_import 不会覆盖。",
+            description = "管理作者风格样本池与改写对照卡：列样本 / 预览全文 / 禁用 / 启用 / 置顶(pin/unpin) / 删除 / 加入自己定稿 / 添加同题材改写对照卡(contrast_add/contrast_delete) / 写作者守则。" +
+                          "生成时按当前场景 + 互补策略从池里取 3 段原文 + 1 段本书高分前文自锚注入（放在不可缓存段，不打断缓存前缀）。" +
+                          "导入语料后先 action=list 抽查，遇到杂页或串专名的样本就 disable；极佳样本可 pin 置顶。" +
+                          "守则与改写对照卡单独保存，重新 style_profile_import 不会覆盖。",
             inputSchema = new ToolSchema
             {
                 properties = new Dictionary<string, ToolProp>
                 {
                     ["id"] = new() { description = "档案 Id；留空用当前书绑定的档案" },
-                    ["action"] = new() { description = "list（默认）/ preview / disable / enable / delete / add / rules" },
-                    ["sample"] = new() { description = "样本编号（list 里的 s01/u01…），preview/disable/enable/delete 用" },
+                    ["action"] = new() { description = "list（默认）/ preview / disable / enable / pin / unpin / delete / add / contrast_add / contrast_delete / rules" },
+                    ["sample"] = new() { description = "样本或对照卡编号（list 里的 s01/u01/c01…），preview/disable/enable/pin/unpin/delete/contrast_delete 用" },
                     ["text"] = new() { description = "action=add 时，一段你自己的定稿正文（≥60 字）" },
                     ["scene"] = new() { description = "action=add 时的场景归类，留空自动判" },
-                    ["note"] = new() { description = "action=add 时这段的示范说明，可留空" },
+                    ["note"] = new() { description = "action=add 或 contrast_add 时的说明，可留空" },
+                    ["pin"] = new() { type = "boolean", description = "action=add 时是否同时置顶（优先选样）" },
+                    ["before"] = new() { description = "action=contrast_add 时，常规 AI 腔示例" },
+                    ["after"] = new() { description = "action=contrast_add 时，改写为目标作者句法的同题材示例" },
                     ["rules"] = new() { description = "action=rules 时的作者守则，一行一条" },
                 },
                 required = new List<string>(),
@@ -835,6 +838,7 @@ internal static class McpServer
                     ["style"] = new() { description = "本次临时用哪份作者风格档案（style_profile_list 里的 id）；留空用书绑定的档案" },
                     ["scene"] = new() { description = "本次写作的场景：对话交锋 / 战斗冲突 / 环境氛围 / 日常推进 / 开篇起笔 / 章末收束。决定从样本池取哪几段原文；留空按章节标题与正文末尾自动判" },
                     ["anchor"] = new() { description = "诊断用 A/B/C：scene=锚定块改成「句长跟场景走」且样本取长短两极；spread=只换成长短两极样本、锚定块不变。正常写作留空" },
+                    ["guard"] = new() { description = "生成后本地风格门控（绑定作者档案时生效）：report（默认，零成本附本地自检诊断）/ auto（触发严重偏离、病态腔或单词堆砌时自动做一次局部微调）/ off（关闭自检）" },
                 },
                 required = new List<string> { "task" },
             },

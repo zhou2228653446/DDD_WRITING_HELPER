@@ -2936,8 +2936,11 @@ namespace 编辑器
                 if (rp != null && rp.Id != authorStyle.Id) rhythmStyle = rp;
             }
             if (authorStyle != null)
-                stable = AuthorStyleBuilder.BuildAnchorBlock(authorStyle, false, rhythmStyle)
-                         + "\n\n" + stable;
+            {
+                var anchor = AuthorStyleBuilder.BuildAnchorBlock(authorStyle, false, rhythmStyle);
+                var contrast = AuthorStyleBuilder.BuildContrastBlock(authorStyle);
+                stable = anchor + (string.IsNullOrWhiteSpace(contrast) ? "" : "\n\n" + contrast) + "\n\n" + stable;
+            }
 
             var related = BuildRelatedChaptersContext();
             var volatileParts = new List<string>();
@@ -2946,16 +2949,20 @@ namespace 编辑器
             {
                 var ch = GetSelectedChapter();
                 var scene = AuthorStyleBuilder.GuessScene(ch?.Title, null, ch?.Content);
-                var samples = AuthorStyleBuilder.SelectSamples(
-                    authorStyle, scene, ch?.ChapterNumber ?? 0);
+                var chNum = ch?.ChapterNumber ?? 0;
+                var samples = AuthorStyleBuilder.SelectSamplesForRequest(
+                    authorStyle, scene, chNum, query: ch?.Title, complementary: true);
                 IReadOnlyList<AuthorStyleProfile.StyleSample>? rhythmSamples = null;
                 if (rhythmStyle != null)
                     rhythmSamples = AuthorStyleBuilder
-                        .SelectSamples(rhythmStyle, scene, ch?.ChapterNumber ?? 0, count: 1)
+                        .SelectSamples(rhythmStyle, scene, chNum, count: 1)
                         .Where(x => samples.All(y => y.Text != x.Text))
                         .ToList();
+                var bookSelf = chNum > 1
+                    ? AuthorStyleBuilder.SelectBookSelfSamples(_currentProject, authorStyle, chNum, scene, maxCount: 1)
+                    : null;
                 var sampleBlock = AuthorStyleBuilder.BuildSampleBlock(
-                    authorStyle, samples, rhythmStyle?.Name, rhythmSamples);
+                    authorStyle, samples, rhythmStyle?.Name, rhythmSamples, bookSelf);
                 if (!string.IsNullOrWhiteSpace(sampleBlock)) volatileParts.Add(sampleBlock);
             }
             return AiPrompts.BuildSections(task, stable,

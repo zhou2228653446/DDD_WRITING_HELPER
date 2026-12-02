@@ -198,7 +198,8 @@ public static class AuthorStyleTools
             {
                 var sb = new System.Text.StringBuilder();
                 sb.AppendLine($"[{p.Id}] {p.Name} 样本池 {p.Samples.Count} 段" +
-                              $"（每次生成按场景 + 章号取 {AuthorStyleBuilder.SamplesPerRequest} 段）");
+                              $"（每次生成按场景 + 互补策略取 {AuthorStyleBuilder.SamplesPerRequest} 段" +
+                              (p.Contrasts.Count > 0 ? $"，另有改写对照卡 {p.Contrasts.Count} 组" : "") + "）");
                 sb.AppendLine($"守则 {p.Rules.Count} 条；场景分布：" +
                     string.Join("、", AuthorStyleBuilder.SceneOrder.Select(sc =>
                         $"{sc} {p.Samples.Count(x => x.Scene == sc && x.Enabled)}")));
@@ -206,10 +207,20 @@ public static class AuthorStyleTools
                 foreach (var x in p.Samples)
                     sb.AppendLine($"· {x.Id,-4} [{x.Scene}] {x.Source} " +
                                   $"{AuthorStyleBuilder.VisibleChars(x.Text)} 字 " +
-                                  $"贴合 {x.Fit:0.00}{(x.Enabled ? "" : "（已禁用）")}｜{x.Note}");
+                                  $"贴合 {x.Fit:0.00}{(x.Pinned ? " [置顶]" : "")}{(x.Enabled ? "" : "（已禁用）")}｜{x.Note}");
+                if (p.Contrasts.Count > 0)
+                {
+                    sb.AppendLine();
+                    sb.AppendLine("同题材改写对照卡：");
+                    foreach (var c in p.Contrasts)
+                        sb.AppendLine($"· {c.Id} {(string.IsNullOrWhiteSpace(c.Note) ? "" : $"[{c.Note}] ")}" +
+                                      $"AI腔：{c.Before.Trim()[..Math.Min(30, c.Before.Trim().Length)]}… → " +
+                                      $"{p.Name}式：{c.After.Trim()[..Math.Min(30, c.After.Trim().Length)]}…");
+                }
                 sb.AppendLine();
-                sb.Append("预览全文：action=preview & sample=<id>；禁用/启用：action=disable|enable；" +
-                          "加自己定稿：action=add & text=... & scene=...；写守则：action=rules & rules=...（换行分隔）");
+                sb.Append("预览全文：action=preview & sample=<id>；禁用/启用/置顶：action=disable|enable|pin|unpin；" +
+                          "加自己定稿：action=add & text=... & scene=...；加改写对照卡：action=contrast_add & before=... & after=...；" +
+                          "写守则：action=rules & rules=...（换行分隔）");
                 return ToolResult.Ok(sb.ToString().Trim());
             }
             case "preview":
@@ -221,6 +232,8 @@ public static class AuthorStyleTools
             }
             case "disable":
             case "enable":
+            case "pin":
+            case "unpin":
             case "delete":
             {
                 var list = p.Samples.ToList();
@@ -228,11 +241,18 @@ public static class AuthorStyleTools
                 if (idx < 0)
                     return ToolResult.Fail($"没有样本「{sampleId}」。action=list 看编号。");
                 if (action == "delete") list.RemoveAt(idx);
+                else if (action is "pin" or "unpin")
+                    list[idx] = list[idx] with { Pinned = action == "pin" };
                 else list[idx] = list[idx] with { Enabled = action == "enable" };
                 AuthorStyleStore.Save(p with { Samples = list });
-                return ToolResult.Ok(action == "delete"
-                    ? $"已从 [{p.Id}] 样本池删除 {sampleId}。"
-                    : $"[{p.Id}] 样本 {sampleId} 已{(action == "enable" ? "启用" : "禁用")}。");
+                return ToolResult.Ok(action switch
+                {
+                    "delete" => $"已从 [{p.Id}] 样本池删除 {sampleId}。",
+                    "pin" => $"[{p.Id}] 样本 {sampleId} 已置顶（优先参与互补选样）。",
+                    "unpin" => $"[{p.Id}] 样本 {sampleId} 已取消置顶。",
+                    "enable" => $"[{p.Id}] 样本 {sampleId} 已启用。",
+                    _ => $"[{p.Id}] 样本 {sampleId} 已禁用。",
+                });
             }
             case "add":
             {
@@ -243,6 +263,7 @@ public static class AuthorStyleTools
                             ?? AuthorStyleBuilder.GuessScene(null, null, text)
                             ?? "日常推进";
                 var note = NovelTools.Str(args, "note").Trim();
+                var pin = NovelTools.Bool(args, "pin", false);
                 var list = p.Samples.ToList();
                 var n = 1;
                 while (list.Any(v => v.Id == $"u{n:00}")) n++;
@@ -253,10 +274,37 @@ public static class AuthorStyleTools
                     Note = note.Length > 0 ? note : "作者本人定稿，优先贴近本书语感",
                     Fit = 1,
                     Enabled = true,
+                    Pinned = pin,
                 });
                 AuthorStyleStore.Save(p with { Samples = list });
-                return ToolResult.Ok($"已把这段定稿加入 [{p.Id}] 样本池（u{n:00}／{scene}）。" +
-                                     "它会和其他样本一样按场景参与轮换。");
+                return ToolResult.Ok($"已把这段定稿加入 [{p.Id}] 样本池（u{n:00}／{scene}" +
+                                     $"{(pin ? "／已置顶" : "")}）。" +
+                                     "它会优先参与按场景与互补策略选样。");
+            }
+            case "contrast_add":
+            {
+                var before = NovelTools.Str(args, "before").Trim();
+                var after = NovelTools.Str(args, "after").Trim();
+                if (string.IsNullOrWhiteSpace(before) || string.IsNullOrWhiteSpace(after))
+                    return ToolResult.Fail("action=contrast_add 需要同时传 before（常规AI腔）与 after（目标作者写法）。");
+                var note = NovelTools.Str(args, "note").Trim();
+                var list = p.Contrasts.ToList();
+                var n = 1;
+                while (list.Any(c => c.Id == $"c{n:00}")) n++;
+                list.Add(new AuthorStyleProfile.StyleContrast($"c{n:00}", before, after, note));
+                AuthorStyleStore.SaveContrasts(p.Id, list);
+                return ToolResult.Ok($"已为 [{p.Id}] 添加同题材改写对照卡 c{n:00}（独立保存，重算档案不覆盖；注入可缓存前缀）。");
+            }
+            case "contrast_delete":
+            {
+                if (string.IsNullOrWhiteSpace(sampleId))
+                    return ToolResult.Fail("action=contrast_delete 需要传 sample=<对照卡编号，如 c01>。");
+                var list = p.Contrasts.ToList();
+                var removed = list.RemoveAll(c => c.Id == sampleId);
+                if (removed == 0)
+                    return ToolResult.Fail($"没有对照卡「{sampleId}」。action=list 看编号。");
+                AuthorStyleStore.SaveContrasts(p.Id, list);
+                return ToolResult.Ok($"已删除 [{p.Id}] 对照卡 {sampleId}。");
             }
             case "rules":
             {
@@ -271,7 +319,7 @@ public static class AuthorStyleTools
             }
             default:
                 return ToolResult.Fail(
-                    $"未知 action「{action}」。可用：list / preview / disable / enable / delete / add / rules。");
+                    $"未知 action「{action}」。可用：list / preview / disable / enable / pin / unpin / delete / add / contrast_add / contrast_delete / rules。");
         }
     }
 

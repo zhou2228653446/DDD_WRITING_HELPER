@@ -576,4 +576,136 @@ public class AuthorStyleTests : IDisposable
         Assert.Equal(picked.Select(x => x.Id),
             AuthorStyleBuilder.SelectSamples(p, "对话交锋", 3, 3, spread: true).Select(x => x.Id));
     }
+
+    // ─────────────── 样本增强：大池互补选样 / 对照卡 / 本书自锚 / 本地门控 ───────────────
+
+    [Fact]
+    public void 互补选样_结合查询相关性与节奏反差并优先置顶样本()
+    {
+        var p = new AuthorStyleProfile
+        {
+            Id = "comp",
+            Name = "互补作者",
+            Samples = new[]
+            {
+                new AuthorStyleProfile.StyleSample("对话交锋",
+                    "“茶凉了。”他低声道。“凉了就倒掉。”她看着窗外的雨丝，淡淡地道。")
+                { Id = "s01", Source = "第1章", Fit = 0.70, Enabled = true },
+                new AuthorStyleProfile.StyleSample("对话交锋",
+                    "“你把账本放在哪儿了？昨晚我明明看见你锁进了柜子最底层，怎么今天一早打开里面只剩半截蜡烛和一封没署名的信？”他压低声音问道。")
+                { Id = "s02", Source = "第2章", Fit = 0.72, Enabled = true },
+                new AuthorStyleProfile.StyleSample("对话交锋",
+                    "“账本不在柜子里，也不在书房。”她慢条斯理地把茶杯推过去，“你真以为我不知道昨晚有人翻过院墙？”")
+                { Id = "s03", Source = "第3章", Fit = 0.85, Enabled = true },
+                new AuthorStyleProfile.StyleSample("对话交锋",
+                    "“走。”“去哪？”“码头的旧仓库。”")
+                { Id = "u01", Source = "用户定稿", Fit = 0.65, Enabled = true, Pinned = true },
+                new AuthorStyleProfile.StyleSample("章末收束",
+                    "门外忽然传来一声极轻的扣门声，像是有人用指节敲了两下木板，随即归于死寂。")
+                { Id = "s04", Source = "第4章·结尾", Fit = 0.80, Enabled = true },
+            },
+        };
+
+        var picked = AuthorStyleBuilder.SelectSamplesForRequest(
+            p, "对话交锋", chapterNumber: 5,
+            query: "审问账本与昨晚翻院墙的人，节奏要张弛有度",
+            count: 3, complementary: true);
+
+        Assert.Equal(3, picked.Count);
+        Assert.Contains(picked, x => x.Id == "u01");                       // 置顶样本入选
+        Assert.Equal(3, picked.Select(x => x.Id).Distinct().Count());      // 不重复
+        // 确定性：同章同查询结果一致
+        var again = AuthorStyleBuilder.SelectSamplesForRequest(
+            p, "对话交锋", chapterNumber: 5,
+            query: "审问账本与昨晚翻院墙的人，节奏要张弛有度",
+            count: 3, complementary: true);
+        Assert.Equal(picked.Select(x => x.Id), again.Select(x => x.Id));
+
+        // 取消置顶后，大纲含「结尾/悬念」时槽位 3 自动补充章末收束结构样本
+        var noPin = p with
+        {
+            Samples = p.Samples.Select(s => s with { Pinned = false, Id = s.Id == "u01" ? "s05" : s.Id }).ToArray(),
+        };
+        var withEnd = AuthorStyleBuilder.SelectSamplesForRequest(
+            noPin, "对话交锋", chapterNumber: 5,
+            query: "两人对峙后在章末留下悬念结尾", count: 3, complementary: true);
+        Assert.Contains(withEnd, x => x.Scene == "章末收束");
+    }
+
+    [Fact]
+    public void 改写对照卡独立持久化_重算档案不覆盖_且可拼入缓存段()
+    {
+        var p = AuthorStyleBuilder.Build("对照作者", Corpus(4), "语料");
+        AuthorStyleStore.Save(p);
+
+        var rAdd = AuthorStyleTools.Samples(null!, JsonDocument.Parse($$"""
+            {"id":"{{p.Id}}","action":"contrast_add","before":"他心中涌起一股难以言喻的情绪，嘴角勾起一抹冰冷的弧度。","after":"他把茶碗往桌沿一磕，水溅出来半寸，没看她。","note":"外化情绪，去掉僵笑弧度"}
+            """).RootElement);
+        Assert.False(rAdd.IsError);
+
+        // 模拟重新 import 覆盖主档案：对照卡必须完整保留
+        var rebuilt = AuthorStyleBuilder.Build("对照作者", Corpus(4), "新语料");
+        AuthorStyleStore.Save(rebuilt);
+
+        var loaded = AuthorStyleStore.Get(p.Id)!;
+        Assert.Single(loaded.Contrasts);
+        var contrastBlock = AuthorStyleBuilder.BuildContrastBlock(loaded);
+        Assert.Contains("同题材改写对照", contrastBlock);
+        Assert.Contains("常规AI腔", contrastBlock);
+        Assert.Contains("对照作者式", contrastBlock);
+
+        // 清理对照卡
+        var rDel = AuthorStyleTools.Samples(null!, JsonDocument.Parse($$"""
+            {"id":"{{p.Id}}","action":"contrast_delete","sample":"c01"}
+            """).RootElement);
+        Assert.False(rDel.IsError);
+        Assert.Empty(AuthorStyleStore.Get(p.Id)!.Contrasts);
+    }
+
+    [Fact]
+    public void 本书高分自锚_挑高契合度前文并排除上章末尾重叠区()
+    {
+        var profile = AuthorStyleBuilder.Build("自锚作者", LongStyleCorpus(), "语料");
+        var goodBlock = string.Join("\n", Enumerable.Repeat(LongStyleParagraph, 8));
+        var weakTail = string.Join("", Enumerable.Repeat("他看她。她低头。灯灭了。命运的齿轮悄然转动。", 22));
+
+        var proj = new NovelProject();
+        proj.Chapters.Add(new Chapter { ChapterNumber = 1, Title = "第一章", Content = goodBlock });
+        proj.Chapters.Add(new Chapter
+        {
+            ChapterNumber = 2,
+            Title = "第二章",
+            // 前半段高质量，末尾 900+ 字是低质量/前情末尾区
+            Content = goodBlock + "\n" + weakTail,
+        });
+
+        var self = AuthorStyleBuilder.SelectBookSelfSamples(proj, profile, currentChapterNumber: 3, maxCount: 1);
+        Assert.Single(self);
+        Assert.DoesNotContain("命运的齿轮", self[0].Text);
+        Assert.Contains("本书第", self[0].Source);
+
+        var block = AuthorStyleBuilder.BuildSampleBlock(profile,
+            AuthorStyleBuilder.SelectSamples(profile, null, 3),
+            bookSelfSamples: self);
+        Assert.Contains("本书高分自锚", block);
+        Assert.Contains(self[0].Text, block);
+    }
+
+    [Fact]
+    public void 本地风格门控_干净文本通过_病态或堆砌触发微调()
+    {
+        var profile = AuthorStyleBuilder.Build("门控作者", LongStyleCorpus(), "语料");
+        var clean = string.Join("\n", Enumerable.Repeat(LongStyleParagraph, 18));
+        var ok = AuthorStyleBuilder.EvaluateStyleGuard(profile, null, clean);
+        Assert.False(ok.NeedsPolish);
+        Assert.True(ok.Score >= 65);
+
+        // 注入病态句 + 签名词「缓缓」暴涨堆砌
+        var bad = string.Join("\n", Enumerable.Repeat("他缓缓地看了一眼，缓缓地走过去，缓缓地坐下。", 8))
+                  + "\n他知道，这一切才刚刚开始。命运的齿轮悄然转动。";
+        var guard = AuthorStyleBuilder.EvaluateStyleGuard(profile, null, bad);
+        Assert.True(guard.NeedsPolish);
+        Assert.NotEmpty(guard.Issues);
+        Assert.Contains("清除文中的", guard.FixInstructions);
+    }
 }

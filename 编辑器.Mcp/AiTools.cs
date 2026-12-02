@@ -179,10 +179,11 @@ internal static class AiTools
         string volatileStyle = "";
         string? styleScene = null;
         IReadOnlyList<AuthorStyleProfile.StyleSample>? styleSamples = null;
+        IReadOnlyList<AuthorStyleProfile.StyleSample>? bookSelfSamples = null;
         // anchor 诊断参数（A/B/C）：
         //   scene  = 锚定块改成「句长跟场景走」+ 长短两极样本
         //   spread = 只换样本（长短两极），锚定块不动 —— 用来分离两个变量的作用
-        // 默认（不传）= 现有行为，界面与既有书不受影响。
+        // 默认（不传）= 多槽位互补选样 + 本章指令相关性打分 + 本书高分自锚。
         var anchorArg = NovelTools.Str(args, "anchor").Trim();
         var sceneBound = string.Equals(anchorArg, "scene", StringComparison.OrdinalIgnoreCase);
         var spreadOnly = string.Equals(anchorArg, "spread", StringComparison.OrdinalIgnoreCase);
@@ -193,9 +194,14 @@ internal static class AiTools
                 : null;
             styleScene = ResolveScene(p, args, instruction, number,
                 chapterForScene?.Title, chapterForScene?.Content);
-            styleSamples = AuthorStyleBuilder.SelectSamples(
-                styleProfile, styleScene, number > 0 ? number : 0,
-                spread: sceneBound || spreadOnly);
+            var queryHint = $"{chapterForScene?.Title} {ChapterOutlineLine(p.ChapterOutline, number)} {instruction}".Trim();
+            styleSamples = (sceneBound || spreadOnly)
+                ? AuthorStyleBuilder.SelectSamples(
+                    styleProfile, styleScene, number > 0 ? number : 0,
+                    spread: true)
+                : AuthorStyleBuilder.SelectSamplesForRequest(
+                    styleProfile, styleScene, number > 0 ? number : 0,
+                    query: queryHint, complementary: true);
             // 混合档再取 1 段节奏档案的样本，与句式样本一起去重后分开标注用途。
             IReadOnlyList<AuthorStyleProfile.StyleSample>? rhythmSamples = null;
             if (rhythmProfile != null)
@@ -204,8 +210,11 @@ internal static class AiTools
                         spread: sceneBound || spreadOnly)
                     .Where(x => styleSamples.All(y => y.Text != x.Text))
                     .ToList();
+            if (task is "continue" or "polish" or "expand" && number > 1)
+                bookSelfSamples = AuthorStyleBuilder.SelectBookSelfSamples(
+                    p, styleProfile, number, styleScene, maxCount: 1);
             volatileStyle = AuthorStyleBuilder.BuildSampleBlock(
-                styleProfile, styleSamples, rhythmProfile?.Name, rhythmSamples);
+                styleProfile, styleSamples, rhythmProfile?.Name, rhythmSamples, bookSelfSamples);
         }
 
         // 技能：界面在 AI 面板选一个，命中功能的生成就用该手法。MCP 侧同样要生效，
@@ -253,11 +262,12 @@ internal static class AiTools
                      LiteratureFormatter.BuildContextBlock(p.LiteratureLibrary);
 
         // 作者风格锚定段：放在稳定段**最前**——它是全篇的风格基调，设定块是参考资料。
-        // 这里只有 L1 数值指令 + L3 守则；原文样本在下面的不可缓存段注入。
+        // 这里只有 L1 数值指令 + L3 守则（+ 可选同题材对照卡）；原文样本在下面的不可缓存段注入。
         if (styleProfile != null)
         {
             var anchor = AuthorStyleBuilder.BuildAnchorBlock(styleProfile, sceneBound, rhythmProfile);
-            stable = anchor + "\n\n" + stable;
+            var contrast = AuthorStyleBuilder.BuildContrastBlock(styleProfile);
+            stable = anchor + (string.IsNullOrWhiteSpace(contrast) ? "" : "\n\n" + contrast) + "\n\n" + stable;
         }
 
         // ★ 必须用 BuildSections 而不是 Build：
@@ -463,6 +473,54 @@ internal static class AiTools
                 "可在软件「AI 设置」里点测试连接确认（MCP 与界面共用同一份配置）。");
         }
 
+        // 生成后本地风格门控：默认 report（零额外 token 成本，只做诊断）；
+        // 显式传 guard=auto 且命中严重偏离/病态腔/单词堆砌时，自动触发一次定向微调。
+        var finalGeneratedText = result.Text;
+        var guardMode = NovelTools.Str(args, "guard", "report").Trim().ToLowerInvariant();
+        AuthorStyleBuilder.StyleGuardReport? guardReport = null;
+        var guardPolished = false;
+        if (styleProfile != null && task is "continue" or "polish" or "expand" && guardMode != "off")
+        {
+            guardReport = AuthorStyleBuilder.EvaluateStyleGuard(styleProfile, rhythmProfile, finalGeneratedText);
+            if (guardMode == "auto" && guardReport.NeedsPolish && !string.IsNullOrWhiteSpace(guardReport.FixInstructions))
+            {
+                PublishStream($"🤖 MCP AI 触发本地风格自检微调（当前契合 {guardReport.Score}/100）…", force: true);
+                var polishPrompt =
+                    "请对下面这段刚生成的小说正文做一次精准的文风局部微调。\n" +
+                    "硬性要求：必须保留全部剧情事件、人物、设定细节与原有对话信息，不可删减情节或改成总结；只修正下面列出的文风偏差与病态句：\n" +
+                    guardReport.FixInstructions +
+                    "\n\n直接输出调整后的完整正文，不要标题、说明或点评：\n\n" +
+                    finalGeneratedText;
+                try
+                {
+                    var polished = await service.CompleteTextAsync(
+                        polishPrompt,
+                        system,
+                        SamplingPresets.Apply(new CompletionOptions
+                        {
+                            MaxTokens = maxTokens,
+                            Model = config.Model,
+                        }, "polish"));
+                    if (polished.IsUsable)
+                    {
+                        var origChars = AuthorStyleBuilder.VisibleChars(finalGeneratedText);
+                        var newChars = AuthorStyleBuilder.VisibleChars(polished.Text);
+                        if (newChars >= origChars * 0.6)
+                        {
+                            var newGuard = AuthorStyleBuilder.EvaluateStyleGuard(styleProfile, rhythmProfile, polished.Text);
+                            if (newGuard.Score >= guardReport.Score || newGuard.Issues.Count < guardReport.Issues.Count)
+                            {
+                                finalGeneratedText = polished.Text;
+                                guardReport = newGuard;
+                                guardPolished = true;
+                            }
+                        }
+                    }
+                }
+                catch { /* 微调失败不丢弃原稿 */ }
+            }
+        }
+
         // ★ 强制发布一次最终用量：stream 事件按 180ms 节流，服务商的 usage 分片
         //   常撞在节流窗口里被吃掉（mock 这类毫秒级响应必吃），而 done 事件不带 token——
         //   不发这一次，界面（桌面 / 网页）最后停在的可能还是「输入 0 + 输出 0」。
@@ -473,12 +531,16 @@ internal static class AiTools
         // 不用猜——尤其是技能静默不生效这类问题，不显示就永远发现不了。
         // 文风这次到底用了哪一组样本，摊开给 agent —— 排查「相邻两章调性不一致」
         // 时不用猜：场景判定和样本轮换结果一眼可见。
+        var sampleIds = (styleSamples ?? Array.Empty<AuthorStyleProfile.StyleSample>())
+            .Concat(bookSelfSamples ?? Array.Empty<AuthorStyleProfile.StyleSample>())
+            .Select(x => x.Id);
         var styleHead = styleProfile == null ? "" :
             $" · 文风={styleProfile.Name}" +
             (rhythmProfile == null ? "" : $" · 节奏={rhythmProfile.Name}") +
             $" · 场景={styleScene ?? "自动"}" +
-            $" · 样本={string.Join(",", (styleSamples ?? Array.Empty<AuthorStyleProfile.StyleSample>())
-                .Select(x => x.Id))}" +
+            $" · 样本={string.Join(",", sampleIds)}" +
+            (guardReport == null ? "" : $" · 契合={guardReport.Score}/100") +
+            (guardPolished ? " · 自检微调=已触发" : "") +
             (sceneBound ? " · 锚定=场景绑定" : spreadOnly ? " · 锚定=两极样本" : "");
         var samplingLabel = legacySampling ? "legacy" : stableSampling ? "stable" : "default";
         var head = $"[task={task} · model={config.Model} · 采样={samplingLabel}" + styleHead +
@@ -490,7 +552,10 @@ internal static class AiTools
                    $" · 输入 {result.InputTokens} / 输出 {result.OutputTokens} token" +
                    (result.CachedInputTokens > 0 ? $" · 缓存命中 {result.CachedInputTokens}" : "") + "]\n\n";
 
-        var body = head + result.Text;
+        var body = head + finalGeneratedText;
+        var guardTail = guardReport != null && guardReport.Issues.Count > 0
+            ? $"\n【本地文风自检】{guardReport.Summary}"
+            : "";
 
         // ---- 5. 可选写回 ----
         // 默认一律关闭：正文是作者的稿子，绝不能在 agent 没明确要求时替他改。
@@ -507,8 +572,8 @@ internal static class AiTools
                 .Equals("append", StringComparison.OrdinalIgnoreCase);
             var oldText = ExistingSettingFor(p, task);
             var finalText = appendSetting && !string.IsNullOrWhiteSpace(oldText)
-                ? oldText!.TrimEnd() + "\n" + result.Text
-                : result.Text;
+                ? oldText!.TrimEnd() + "\n" + finalGeneratedText
+                : finalGeneratedText;
 
             s.Snapshot($"MCP ai_write({task})写入设定前");
             if (!NovelTools.ApplySettingField(p, settingTarget, finalText))
@@ -540,11 +605,11 @@ internal static class AiTools
             if (append)
             {
                 var sep = chapter.Content.EndsWith('\n') || chapter.Content.Length == 0 ? "" : "\n";
-                chapter.Content = chapter.Content + sep + result.Text;
+                chapter.Content = chapter.Content + sep + finalGeneratedText;
             }
             else
             {
-                chapter.Content = result.Text;
+                chapter.Content = finalGeneratedText;
             }
 
             chapter.ModifiedDate = DateTime.Now;
@@ -553,7 +618,7 @@ internal static class AiTools
 
             return ToolResult.Ok(body +
                 $"\n\n✅ 已{(append ? "追加到" : "覆盖")}第{chapter.ChapterNumber}章「{chapter.Title}」：" +
-                $"{before} 字 → {chapter.WordCount} 字（writeMode={mode}）。");
+                $"{before} 字 → {chapter.WordCount} 字（writeMode={mode}）。" + guardTail);
         }
 
         var hint = settingTarget != null
@@ -562,7 +627,7 @@ internal static class AiTools
             : "（只返回文本，未改动正文。要落盘：再调一次加 writeBack=true，" +
               "或自行整理后用 chapter_write 写入。）";
 
-        return ToolResult.Ok(body + "\n\n" + hint);
+        return ToolResult.Ok(body + "\n\n" + hint + guardTail);
     }
 
     /// <summary>
